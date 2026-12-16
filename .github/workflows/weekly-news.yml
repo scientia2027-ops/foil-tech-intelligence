@@ -8,6 +8,15 @@ on:
         description: 'Skip offline machine translation (faster)'
         type: boolean
         default: false
+      start_date:
+        description: 'Historical start date (YYYY-MM-DD), optional'
+        type: string
+      end_date:
+        description: 'Historical end date (YYYY-MM-DD), optional'
+        type: string
+concurrency:
+  group: foil-content-${{ github.ref }}
+  cancel-in-progress: false
 permissions:
   contents: write
 jobs:
@@ -19,9 +28,6 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Diagnostic raw RSS source counts
-        if: ${{ github.event_name == 'push' }}
-        run: python scripts/diagnose_rss.py
       - name: Install free local translation tools
         if: ${{ !inputs.no_translate }}
         run: |
@@ -29,17 +35,20 @@ jobs:
       - name: Collect RSS candidates
         env:
           SKIP_TRANSLATE: ${{ inputs.no_translate }}
+          START_DATE: ${{ inputs.start_date }}
+          END_DATE: ${{ inputs.end_date }}
         run: |
-          if [ "$SKIP_TRANSLATE" = "true" ]; then
-            python scripts/update_weekly.py --no-translate
-          else
-            python scripts/update_weekly.py
+          args=()
+          if [[ "$SKIP_TRANSLATE" == "true" ]]; then args+=(--no-translate); fi
+          if [[ -n "$START_DATE" || -n "$END_DATE" ]]; then
+            args+=(--from "$START_DATE" --to "$END_DATE")
           fi
+          python scripts/update_weekly.py "${args[@]}"
       - name: Commit review queue only
         run: |
           git config user.name "foil-intelligence-bot"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add data/pending_news.json
+          git add data/pending_news.json data/pending_index.json data/pending_archive/
           if ! git diff --cached --quiet; then
             git commit -m "data: collect free RSS news candidates"
             git push

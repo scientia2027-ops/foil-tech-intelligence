@@ -1,6 +1,14 @@
 name: Import reviewed weekly intelligence
 on:
   workflow_dispatch:
+    inputs:
+      replace_edition:
+        description: 'Replace an existing edition with the entire reviewed file'
+        type: boolean
+        default: false
+concurrency:
+  group: foil-content-${{ github.ref }}
+  cancel-in-progress: false
 permissions:
   contents: write
 jobs:
@@ -12,7 +20,12 @@ jobs:
         with:
           python-version: '3.12'
       - name: Validate and import reviewed JSON
-        run: python scripts/import_reviewed.py
+        env:
+          REPLACE_EDITION: ${{ inputs.replace_edition }}
+        run: |
+          args=()
+          if [[ "$REPLACE_EDITION" == "true" ]]; then args+=(--replace-edition); fi
+          python scripts/import_reviewed.py "${args[@]}"
       - name: Update offline website snapshot
         run: python scripts/embed_data.py
       - name: Commit reviewed edition
