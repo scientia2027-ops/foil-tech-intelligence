@@ -1,168 +1,435 @@
 #!/usr/bin/env python3
-"""Free weekly public-news intake, offline preliminary translation, NO paid API.
-Only saves candidates for manual fact-checking. Never publishes candidate stories.
-"""
+"""Collect public leads. Only reviewed_import can publish an edition."""
 import argparse
 import hashlib
 import json
+import random
 import re
 import sys
-import urllib.parse
+import time
+import unicodedata
+import urllib.error
+import urllib.parse as urlparse
 import urllib.request
 import xml.etree.ElementTree as ET
-from datetime import datetime, timedelta
+from collections import Counter
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
+from html import unescape
+from html.parser import HTMLParser
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from zoneinfo import ZoneInfo
 
 ROOT = Path(__file__).resolve().parents[1]
 TZ = ZoneInfo("Asia/Taipei")
-FEEDS = [
-    ("hot stamping foil printing labels packaging", "熱燙與裝飾"),
-    ("cold foil transfer flexographic printing", "冷燙與應用"),
-    ("digital embellishment digital foil printing", "數位燙金"),
-    ("LEONHARD KURZ foil embossing labels", "競品動態"),
-    ("API Foilmakers transfer foil packaging", "競品動態"),
-    ("KATANI foil hot stamping", "競品動態"),
-    ("flexographic UV ink inline inspection label press", "印刷與品質"),
+FALLBACK_TARGET = 6
+MAX_ATTEMPTS = 3
+MAX_WAIT = 20
+MAX_BYTES = 2_500_000
+
+HOT = "熱燙與裝飾"
+COLD = "冷燙與應用"
+DIGITAL = "數位燙金"
+QUALITY = "印刷與品質"
+COMPETITOR = "競品動態"
+TOPICS = {
+    COLD: r"\bcold[- ](?:foil(?:ing)?|transfer)\b|冷燙",
+    DIGITAL: r"\b(?:digital (?:foil(?:ing)?|cold foil|embellish\w+|hot stamping)|toner foil(?:ing)?)\b|數位燙",
+    HOT: r"\b(?:hot[- ]foil(?:ing)?|hot[- ]stamp(?:ing)?|(?:transfer|stamping|decorative) foils?|foil(?:ing)? (?:stamp(?:ing)?|embossing|decorat\w+)|print embellish\w+)\b|熱燙|燙金|箔轉印",
+}
+PROCESS = re.compile(
+    r"\b(?:uv[- ]cur\w+|uv[- ](?:ink|adhesive)s?|(?:print|inline) inspection|"
+    r"flexographic press(?:es)?|(?:label|offset) press(?:es)?|printbar|"
+    r"metalli[sz]ed (?:film|pet)|(?:printing|converting) equipment|die[- ]cut\w+)\b", re.I)
+CONTEXT = re.compile(r"\b(?:print\w*|label\w*|packag\w*|carton\w*|flexo\w*|offset|converting)\b", re.I)
+NOISE = re.compile(
+    r"\b(?:market (?:size|report|forecast)|forecast to 20\d\d|stock price|football|hockey|"
+    r"bitcoin|aluminium foil roll|kitchen foil|cardmaking|scrapbook\w*|stampin[’']? up)\b", re.I)
+
+@dataclass(frozen=True)
+class Feed:
+    name: str
+    url: str
+    kind: str = "industry"
+    official_domain: str = ""
+    format: str = "rss"
+
+
+DIRECT = (
+    Feed("PostPress", "https://postpressmag.com/feed/"),
+    Feed("Packaging Impressions", "https://www.packagingimpressions.com/feed/"),
+    Feed("Printing Impressions", "https://www.piworld.com/feed/"),
+    Feed("The Packaging Portal", "https://www.thepackagingportal.com/feed/"),
+    Feed("Foilco", "https://www.foilco.com/feed/", "official"),
+    Feed("LEONHARD KURZ", "https://www.kurz-world.com/en/newsroom/press/", "kurz"),
+)
+WP_ARCHIVES = tuple(feed for feed in DIRECT if feed.name != "The Packaging Portal" and feed.kind != "kurz")
+QUERIES = (
+    ('"hot stamping" foil printing', ""),
+    ('"cold foil" OR "cold transfer" printing', ""),
+    ('"digital embellishment" OR "digital foil" packaging', ""),
+    ('"UV curing" OR "print inspection" packaging printing', ""),
+    ('site:labelsandlabeling.com foil OR embellishment', ""),
+    ('site:apitransfer.com foil OR transfer', "apitransfer.com"),
+    ('site:katani.co.jp foil OR stamping', "katani.co.jp"),
+)
+REVIEW_STEPS = [
+    "開啟原文並核對發布日期、產品型號和可查證事實；搜尋轉址須換成直接原文網址。",
+    "校對臺灣繁體中文，檢查重複報導，區分廠商宣稱與已驗證事實。",
+    "完成編輯核准後，以 GitHub Actions 匯入正式週報。",
 ]
-EXCLUDE = ("football", "hockey", "bitcoin", "stock market", "court", "police",
-           "investment advice", "gold price", "real estate", "print on demand",
-           "printing services in", "high-quality printing solutions in",
-           "providing fast and high-quality", "local printing company")
-RELEVANCE = ("foil", "stamping", "embellish", "flexo", "label press",
-             "printing press", "printing equipment", "holograph", "gravure",
-             "offset", "uv ink", "uv-cur", "print inspection", "laminat",
-             "packaging material", "substrate", "metallic", "packaging printing",
-             "printing technology", "printing industry", "printbar",
-             "printing ink", "colour management", "color management",
-             "label market", "label printing", "label finisher", "press line", "printing solutions")
-MAX_ITEMS = 14
+
+
+def clean(value):
+    return re.sub(r"\s+", " ", unescape(re.sub(r"<[^>]+>", " ", value or ""))).strip()
+
+
+def weeks(start, end):
+    return f"{start.isocalendar().year}-W{start.isocalendar().week:02d}" if (
+        start.weekday() == 0 and end == start + timedelta(days=6)
+    ) else f"{start.isoformat()}_to_{end.isoformat()}"
+
+
+def week_range(today):
+    monday = today - timedelta(days=today.weekday())
+    return monday - timedelta(days=7), monday - timedelta(days=1)
+
+
+def normalized_url(url):
+    try:
+        parts = urlparse.urlsplit(url)
+        if parts.scheme != "https" or not parts.hostname or parts.username or parts.password:
+            return ""
+        if parts.port not in (None, 443):
+            return ""
+    except ValueError:
+        return ""
+    query = [(key, val) for key, val in urlparse.parse_qsl(parts.query, keep_blank_values=True)
+             if not key.lower().startswith("utm_") and key.lower() not in {"fbclid", "gclid", "oc"}]
+    return urlparse.urlunsplit(("https", parts.hostname.removeprefix("www."),
+                              parts.path.rstrip("/") or "/", urlparse.urlencode(sorted(query)), ""))
+
+
+def direct_url(url):
+    normalized = normalized_url(url)
+    if not normalized:
+        return False
+    parts = urlparse.urlsplit(normalized)
+    google = parts.hostname == "google.com" or parts.hostname.startswith("news.google.")
+    bing = parts.hostname == "bing.com" and parts.path.lower() in {"/news/apiclick.aspx", "/news/search"}
+    return not (google or bing)
+
+
+def title_key(title):
+    return re.sub(r"[\W_]+", "", unicodedata.normalize("NFKC", title).casefold())
+
+
+def relevance(title, summary, publisher):
+    subject = f"{title} {summary}"
+    if NOISE.search(title) or publisher.casefold() == "indexbox":
+        return "", 0
+    for category, pattern in TOPICS.items():
+        if re.search(pattern, title, re.I):
+            return category, 4
+        if re.search(pattern, summary, re.I) and CONTEXT.search(subject):
+            return category, 3
+    if PROCESS.search(title) and CONTEXT.search(subject):
+        return QUALITY, 2
+    return "", 0
+
+
+def retry_after(value, now):
+    if not value:
+        return None
+    if re.fullmatch(r"[0-9]+", value) and len(value) <= 10:
+        return int(value)
+    try:
+        return max(0, (parsedate_to_datetime(value) - now).total_seconds())
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+class Fetcher:
+    def __init__(self, fetch=urllib.request.urlopen, sleep=time.sleep, clock=time.monotonic):
+        self.fetch = fetch
+        self.sleep = sleep
+        self.clock = clock
+        self.cooldown = {}
+
+    def __call__(self, endpoint):
+        host = urlparse.urlsplit(endpoint).hostname
+        if self.cooldown.get(host, 0) > self.clock():
+            raise RuntimeError("略過同站請求｜HTTP 429／伺服器要求暫緩")
+        req = urllib.request.Request(endpoint, headers={"User-Agent": "FoilTechIntelligence RSS/1.0"})
+        for attempt in range(MAX_ATTEMPTS):
+            delay = 2 ** attempt + random.uniform(0, 0.5)
+            try:
+                with self.fetch(req, timeout=12) as response:
+                    body = response.read(MAX_BYTES + 1)
+                if len(body) > MAX_BYTES:
+                    raise ValueError("來源回應超過大小上限")
+                return body
+            except urllib.error.HTTPError as exc:
+                requested = retry_after(exc.headers.get("Retry-After") if exc.headers else None,
+                                        datetime.now(timezone.utc))
+                exc.close()
+                if exc.code not in {429, 500, 502, 503, 504}:
+                    raise
+                if requested is not None:
+                    delay = max(delay, requested)
+                if delay > MAX_WAIT or attempt == MAX_ATTEMPTS - 1:
+                    if exc.code == 429 or requested is not None:
+                        self.cooldown[host] = self.clock() + max(60, delay)
+                    raise
+            except (TimeoutError, urllib.error.URLError):
+                if attempt == MAX_ATTEMPTS - 1:
+                    raise
+            self.sleep(delay)
+
+
+class KurzPress(HTMLParser):
+    """Parse the English newsroom cards and keep the publisher's calendar date."""
+    def __init__(self):
+        super().__init__()
+        self.cards = []
+        self.card = {}
+        self.field = ""
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == "div" and attrs.get("id", "").startswith("enfn"):
+            self.card = {"url": "", "title": "", "date": ""}
+        if not self.card:
+            return
+        if tag == "a" and attrs.get("href", "").startswith("/en/newsroom/press/"):
+            self.card["url"] = urlparse.urljoin(DIRECT[-1].url, attrs["href"])
+        if tag == "h3":
+            self.field = "title"
+        if tag == "h4" and "small" in attrs.get("class", "").split():
+            self.field = "date"
+
+    def handle_data(self, data):
+        if self.field and self.card:
+            self.card[self.field] += data
+
+    def handle_endtag(self, tag):
+        if tag == "h3":
+            self.field = ""
+        if tag == "h4" and self.field == "date":
+            self.field = ""
+            try:
+                day = datetime.strptime(clean(self.card["date"]), "%d/%m/%Y").date().isoformat()
+            except ValueError:
+                return
+            if self.card["url"] and self.card["title"]:
+                self.cards.append((clean(self.card["title"]), self.card["url"], day, "LEONHARD KURZ", ""))
+            self.card = {}
+
+
+def feed_rows(feed, body):
+    if feed.format == "wordpress":
+        posts = json.loads(body)
+        if not isinstance(posts, list):
+            raise ValueError("來源未回傳文章清單")
+        return [(clean(post["title"]["rendered"]), post["link"],
+                 post["date_gmt"] + "Z" if post.get("date_gmt") else post["date"][:10],
+                 feed.name.removesuffix("｜日期索引"), clean(post.get("excerpt", {}).get("rendered")))
+                for post in posts]
+    if feed.kind == "kurz":
+        parser = KurzPress()
+        parser.feed(body.decode("utf-8"))
+        if not parser.cards:
+            raise ValueError("KURZ 新聞卡片結構無法辨識")
+        return parser.cards
+    root = ET.fromstring(body)
+    for element in root.iter():
+        element.tag = element.tag.rsplit("}", 1)[-1]
+    if root.tag not in {"rss", "feed", "RDF"}:
+        raise ValueError("來源未回傳 RSS／Atom")
+    result = []
+    for row in root.findall(".//item") + root.findall("./entry"):
+        links = [link for link in row.findall("link") if link.get("rel", "alternate") == "alternate"]
+        link = next((link.get("href") or link.text for link in links if link.get("href") or link.text), "")
+        source = row.findtext("source") or row.findtext("Source") or feed.name
+        result.append((clean("".join(row.find("title").itertext())) if row.find("title") is not None else "",
+                       clean(link), clean(row.findtext("pubDate") or row.findtext("published") or row.findtext("date")),
+                       clean(source), clean(row.findtext("description") or row.findtext("summary"))))
+    return result
+
+
+def published_day(value):
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+        return date.fromisoformat(value)
+    try:
+        moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        moment = parsedate_to_datetime(value)
+    return moment.replace(tzinfo=moment.tzinfo or timezone.utc).astimezone(TZ).date()
+
+
+def archive_feeds(start, end):
+    # Ask for one bounded page. Apply the exact Taipei window after parsing.
+    params = urlparse.urlencode({
+        "after": f"{start - timedelta(days=1)}T00:00:00",
+        "before": f"{end + timedelta(days=2)}T00:00:00",
+        "per_page": 100, "_fields": "date,date_gmt,link,title,excerpt",
+    })
+    for feed in WP_ARCHIVES:
+        endpoint = urlparse.urljoin(feed.url, "/wp-json/wp/v2/posts") + "?" + params
+        yield Feed(f"{feed.name}｜日期索引", endpoint, feed.kind, format="wordpress")
+
+
+def search_feeds(engine, start, end):
+    until = end + timedelta(days=1)
+    for keyword, official in QUERIES:
+        if engine == "Google":
+            endpoint = "https://news.google.com/rss/search?"
+            params = {"q": f"{keyword} after:{start - timedelta(days=1)} before:{until}",
+                      "hl": "en-US", "gl": "US", "ceid": "US:en"}
+        else:
+            endpoint = "https://www.bing.com/news/search?"
+            params = {"q": keyword, "format": "rss", "setlang": "en-US"}
+        yield Feed(f"{engine}｜{keyword}", endpoint + urlparse.urlencode(params), "search", official)
+
+
+def bing_original(url):
+    parts = urlparse.urlsplit(url)
+    if parts.hostname in {"bing.com", "www.bing.com"} and parts.path.lower() == "/news/apiclick.aspx":
+        return urlparse.parse_qs(parts.query).get("url", [url])[0]
+    return url
+
+
+def collect(start, end, fetch, already_reviewed=(), backfill=False):
+    records, stats, errors = [], [], []
+
+    def scan(feeds):
+        for feed in feeds:
+            counts = Counter()
+            try:
+                rows = feed_rows(feed, fetch(feed.url))
+                counts["read"] = len(rows)
+                if feed.format == "wordpress" and len(rows) == 100:
+                    errors.append(f"{feed.name}：已達 100 筆查詢上限，較長區間可分週回補")
+                for title, url, raw_date, publisher, summary in rows:
+                    try:
+                        day = published_day(raw_date)
+                        url = bing_original(url)
+                    except (TypeError, ValueError, OverflowError):
+                        counts["invalid"] += 1
+                        continue
+                    if not normalized_url(url) or not title:
+                        counts["invalid"] += 1
+                        continue
+                    if not start <= day <= end:
+                        counts["outside"] += 1
+                        continue
+                    suffix = " - " + publisher
+                    if title.casefold().endswith(suffix.casefold()):
+                        title = title[:-len(suffix)]
+                    category, score = relevance(title, summary, publisher)
+                    if not score:
+                        counts["low_relevance"] += 1
+                        continue
+                    domain = urlparse.urlsplit(url).hostname
+                    kind = feed.kind
+                    if kind == "kurz" or (feed.official_domain and
+                            (domain == feed.official_domain or domain.endswith("." + feed.official_domain))):
+                        kind = "official"
+                    same_key = normalized_url(url)
+                    records.append({
+                        "id": "lead-" + hashlib.sha256(same_key.encode()).hexdigest()[:16],
+                        "date": day.isoformat(), "category": COMPETITOR if kind == "official" else category,
+                        "source": publisher, "source_type": kind, "via": feed.name, "url": url,
+                        "original_title": title, "title_zh": "", "relevance_score": score,
+                        "review_status": "待人工查核原文",
+                        "translation_status": "待人工翻譯",
+                        "verification": "請核對原文日期與內容；官方消息屬廠商公開宣稱。"
+                        if kind == "official" else "新聞線索，請核對原文日期與內容。",
+                    })
+                    counts["matched"] += 1
+                state = "ok"
+            except (OSError, RuntimeError, ValueError, ET.ParseError, KeyError, TypeError) as exc:
+                state = "error"
+                errors.append(f"{feed.name}：{exc}")
+            stats.append({"source": feed.name, "state": state, **counts})
+
+    scan(DIRECT)
+    if backfill or len(unique_records(records, already_reviewed)) < FALLBACK_TARGET:
+        scan(archive_feeds(start, end))
+    scan(search_feeds("Google", start, end))
+    eligible = unique_records(records, already_reviewed)
+    if len(eligible) < FALLBACK_TARGET or not any(s["state"] == "ok" for s in stats if s["source"].startswith("Google｜")):
+        scan(search_feeds("Bing", start, end))
+        eligible = unique_records(records, already_reviewed)
+    return eligible, stats, errors
+
+
+def unique_records(records, excluded=()):
+    ordered = sorted(records, key=lambda n: (direct_url(n["url"]), n.get("source_type") == "official",
+                                              n.get("relevance_score", 0), n["date"]), reverse=True)
+    result, urls, titles = [], set(), set()
+    for n in excluded:
+        urls.add(normalized_url(n.get("url", "")))
+        if n.get("original_title"):
+            titles.add(title_key(n["original_title"]))
+    for item in ordered:
+        url, title = normalized_url(item["url"]), title_key(item["original_title"])
+        if url in urls or title in titles:
+            continue
+        urls.add(url)
+        titles.add(title)
+        result.append(item)
+    return result
 
 
 def read(path):
-    return json.loads(Path(path).read_text(encoding="utf-8"))
+    return json.loads(path.read_text(encoding="utf-8"))
 
 
 def write(path, obj):
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-
-
-def week_range():
-    now = datetime.now(TZ).date()
-    monday = now - timedelta(days=now.weekday())
-    start, end = monday - timedelta(days=7), monday - timedelta(days=1)
-    week = start.isocalendar()
-    return start, end, f"{week.year}-W{week.week:02d}"
-
-
-def clean(s):
-    return re.sub(r"\s+", " ", str(s or "")).strip()
-
-
-def valid_title(title):
-    low = title.lower()
-    if len(title) < 18 or any(bad in low for bad in EXCLUDE):
-        return False
-    return any(term in low for term in RELEVANCE)
-
-
-def get_rss(start, end):
-    records, errors = [], []
-    for keyword, category in FEEDS:
-        query = f"{keyword} after:{start.isoformat()} before:{(end + timedelta(days=1)).isoformat()}"
-        endpoint = "https://news.google.com/rss/search?" + urllib.parse.urlencode(
-            {"q": query, "hl": "en-US", "gl": "US", "ceid": "US:en"})
+    with NamedTemporaryFile("w", dir=path.parent, encoding="utf-8", delete=False) as output:
+        temporary = Path(output.name)
         try:
-            req = urllib.request.Request(endpoint, headers={"User-Agent": "Mozilla/5.0 FoilTechNewsReview/2.0"})
-            with urllib.request.urlopen(req, timeout=18) as resp:
-                rss = ET.fromstring(resp.read(2_500_000))
-            for node in rss.findall(".//item")[:25]:
-                title, url = clean(node.findtext("title")), clean(node.findtext("link"))
-                if not url.startswith("https://"):
-                    continue
-                publisher = node.find("source")
-                source = clean(publisher.text) if publisher is not None else "Google News RSS"
-                if " - " in title:
-                    left, right = title.rsplit(" - ", 1)
-                    if right.casefold() == source.casefold():
-                        title = left.strip()
-                if not valid_title(title):
-                    continue
-                try:
-                    dt = parsedate_to_datetime(clean(node.findtext("pubDate"))).astimezone(TZ).date()
-                except Exception:
-                    continue
-                if not start <= dt <= end:
-                    continue
-                records.append({
-                    "id": "rss-" + hashlib.sha256(url.encode("utf-8")).hexdigest()[:14],
-                    "date": dt.isoformat(),
-                    "category": category,
-                    "source": source or "Google News RSS",
-                    "url": url,
-                    "original_title": title,
-                    "title_zh": "",
-                    "translation_status": "待機器翻譯",
-                    "review_status": "待人工查核原文",
-                    "verification": "RSS 僅為新聞候選；尚未核對原文、技術數據或來源宣稱。",
-                })
-        except Exception as exc:
-            errors.append(f"{keyword}: {str(exc)[:140]}")
-    unique = {}
-    for item in sorted(records, key=lambda n: n["date"], reverse=True):
-        key = re.sub(r"[^a-z0-9]", "", item["original_title"].casefold())
-        if key not in unique:
-            unique[key] = item
-    return list(unique.values())[:MAX_ITEMS], errors
+            output.write(json.dumps(obj, ensure_ascii=False, indent=2) + "\n")
+            output.close()
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
 
 
-
-def fallback_bing(start,end):
-    """Free Bing News RSS fallback; metadata are unverified leads."""
-    results,errors=[],[]
-    for query,cat in [("hot stamping foil printing","熱燙"),("cold foil print packaging","冷燙"),("digital embellishment labels","數位裝飾"),("flexographic printing equipment","印刷設備")]:
-        link="https://www.bing.com/news/search?"+urllib.parse.urlencode({"q":query,"format":"rss","setlang":"en-US"})
-        try:
-            request=urllib.request.Request(link,headers={"User-Agent":"Mozilla/5.0"})
-            with urllib.request.urlopen(request,timeout=20) as response:
-                xml=ET.fromstring(response.read(1200000))
-            for node in xml.findall(".//item")[:30]:
-                title=clean(node.findtext("title"))
-                url=clean(node.findtext("link"))
-                if not valid_title(title) or not url.startswith("https://"):continue
-                try: dt=parsedate_to_datetime(clean(node.findtext("pubDate"))).astimezone(TZ).date()
-                except Exception:continue
-                if not start<=dt<=end:continue
-                results.append({"id":"bing-"+hashlib.sha256(url.encode()).hexdigest()[:14],
-                    "date":dt.isoformat(),"category":cat,"source":"Bing News RSS","url":url,
-                    "original_title":title,"title_zh":"","translation_status":"待機器翻譯",
-                    "review_status":"待人工查核原文",
-                    "verification":"Bing RSS metadata only; article dates and claims must be verified."})
-        except Exception as exc:errors.append("Bing "+cat+": "+str(exc)[:100])
-    return results,errors
-
-def historical_leads(start,end):
-    """Existing published records for editor reference only, never new discoveries."""
-    path=ROOT/"data/issues.json"
-    if not path.exists():return []
-    try:
-        editions=read(path)["editions"];out=[]
-        for edition in editions:
-            for n in edition.get("news",[]):
-                try:dt=datetime.strptime(str(n.get("date","")),"%Y-%m-%d").date()
-                except ValueError:continue
-                if not start<=dt<=end or not str(n.get("url","")).startswith("https://"):continue
-                out.append({"id":"history-"+str(n.get("id","")),"date":dt.isoformat(),
-                    "category":n.get("category","印刷"),"source":n.get("source","歷史週報"),"url":n["url"],
-                    "original_title":n.get("original_title") or n.get("title",""),
-                    "title_zh":n.get("title",""),"translation_status":"沿用已刊登中文標題",
-                    "review_status":"已發布歷史資料｜僅供重新審查，不是新新聞",
-                    "verification":"Previously published edition, not newly fetched RSS."})
-        return out
-    except Exception:return []
-
+def preserve_period(data, payload):
+    archive = data / "pending_archive"
+    latest_path = data / "pending_news.json"
+    if latest_path.exists():
+        latest = read(latest_path)
+        key = latest.get("week_id", "")
+        if re.fullmatch(r"20\d{2}-W\d{2}", key) and not (archive / f"{key}.json").exists():
+            write(archive / f"{key}.json", latest)
+    target = archive / f'{payload["week_id"]}.json'
+    old = read(target) if target.exists() else {}
+    prior = old.get("items", [])
+    translations = {(title_key(n["original_title"]), n["original_title"]): n
+                    for n in prior if n.get("title_zh")}
+    # Keep prior results on partial or empty reruns, with preference for a direct publisher link.
+    combined = unique_records(payload["items"] + prior)
+    for item in combined:
+        prev = translations.get((title_key(item["original_title"]), item["original_title"]))
+        if prev and not item.get("title_zh"):
+            item.update(title_zh=prev["title_zh"], translation_status=prev["translation_status"])
+    payload["items"] = combined
+    payload["status"] = "候選待人工查核" if combined else "此區間尚無可用候選"
+    write(target, payload)
+    if payload["scheduled_period"]:
+        write(latest_path, payload)
+    periods = []
+    for path in sorted(archive.glob("*.json"), reverse=True):
+        record = read(path)
+        periods.append({"id": record["week_id"], "period": record["period"],
+                        "count": len(record["items"]), "file": path.name})
+    write(data / "pending_index.json", periods)
 class OfflineTranslator:
     """Argos Translate en->zh, OpenCC Simplified->Traditional/Taiwan.
     If model download fails, leave English visible as original, not a fake translation.
@@ -177,9 +444,9 @@ class OfflineTranslator:
             from opencc import OpenCC
             self.translate = translate
             self.converter = OpenCC("s2twp")
-            installed = translate.get_installed_languages()
-            if not any(getattr(x, "code", "") == "en" for x in installed) or \
-                    not any(getattr(x, "code", "") == "zh" for x in installed):
+            installed = pkg.get_installed_packages()
+            if not any(x.from_code == "en" and x.to_code == "zh" for x in installed):
+                pkg.update_package_index()
                 package = next((x for x in pkg.get_available_packages()
                                 if x.from_code == "en" and x.to_code == "zh"), None)
                 if package is None:
@@ -202,66 +469,48 @@ class OfflineTranslator:
 
 
 def main():
-    p = argparse.ArgumentParser()
-    p.add_argument("--dry-run", action="store_true", help="Do not modify website data")
-    p.add_argument("--no-translate", action="store_true", help="Collect headlines without downloading a translation model")
-    args = p.parse_args()
-    start, end, week_id = week_range()
-    items, errors = get_rss(start, end)
-    if not items:
-        errors.append("Google News RSS returned zero usable headlines from all seven queries")
-        extra_items, extra_errors = fallback_bing(start,end)
-        items.extend(extra_items)
-        errors.extend(extra_errors)
-    if not items:
-        items=historical_leads(start,end)
-        if items: errors.append("Only historical reference records found; these are NOT new RSS news")
-    seen=set();unique=[]
-    for item in items:
-        u=item["url"].split("?")[0]
-        if u not in seen:
-            seen.add(u);unique.append(item)
-    items=unique[:MAX_ITEMS]
-    translator = None
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--no-translate", action="store_true")
+    parser.add_argument("--from", dest="start", type=date.fromisoformat)
+    parser.add_argument("--to", dest="end", type=date.fromisoformat)
+    args = parser.parse_args()
+    today = datetime.now(TZ).date()
+    if bool(args.start) != bool(args.end):
+        parser.error("--from and --to must be supplied together")
+    start, end = (args.start, args.end) if args.start else week_range(today)
+    if start > end or end > today or (end - start).days >= 31:
+        parser.error("date range must be chronological, up to 31 days, and cannot end in the future")
+    db = read(ROOT / "data/issues.json")
+    reviewed = [n for edition in db["editions"] if edition.get("review_status") in {"reviewed", "human_approved"}
+                for n in edition.get("news", [])]
+    items, stats, errors = collect(start, end, Fetcher(), reviewed, backfill=bool(args.start))
     if items and not args.no_translate:
         translator = OfflineTranslator()
         if translator.error:
-            print("WARN translation unavailable:", translator.error, file=sys.stderr)
+            errors.append(f"離線翻譯暫不可用：{translator.error}")
         for item in items:
-            chinese = translator.convert(item["original_title"])
-            if chinese:
-                item["title_zh"] = chinese
-                item["translation_status"] = "免費離線機器初譯｜待人工校對"
-            else:
-                item["translation_status"] = "翻譯暫不可用｜保留英文原標題"
-    else:
-        for item in items:
-            item["translation_status"] = "待人工翻譯"
+            translated = translator.convert(item["original_title"])
+            if translated:
+                item.update(title_zh=translated, translation_status="離線機器初譯｜待人工校對")
     payload = {
-        "week_id": week_id,
-        "period": f"{start.isoformat()}–{end.isoformat()}",
+        "week_id": weeks(start, end), "period": f"{start}–{end}",
         "collected_at": datetime.now(TZ).isoformat(timespec="seconds"),
-        "status": "RSS 候選待審｜非正式週報" if any(not n["id"].startswith("history-") for n in items) else "未找到新新聞｜歷史資料僅供參考",
-        "source_method": "Google News RSS / Bing News RSS / already published historical references (free)",
-        "translation_method": "Argos Translate en-zh + OpenCC 繁體中文（若模型可用）",
-        "items": items,
-        "errors": errors,
-        "review_steps": [
-            "逐一開啟原始報導，確認日期、產品型號和可核實事實",
-            "校對繁體中文標題，去除不相關或重複消息",
-            "利用 ChatGPT 撰寫重點結論、工程風險及品質驗證提案",
-            "人工審核並以 GitHub Actions 匯入正式週報",
-        ],
+        "source_method": "公開產業 RSS／競品官方公開消息／Google News RSS／Bing News RSS",
+        "translation_method": "Argos Translate + OpenCC 臺灣繁體中文",
+        "scheduled_period": not args.start, "items": items,
+        "source_stats": stats, "errors": errors, "review_steps": REVIEW_STEPS,
     }
-    translated = sum(bool(n["title_zh"]) for n in items)
-    print(f"COLLECTED {week_id}: {len(items)} candidates, {translated} machine translations, {len(errors)} feed errors")
-    if args.dry_run:
-        print("DRY RUN: no files changed")
-    else:
-        write(ROOT / "data/pending_news.json", payload)
-        print("Saved data/pending_news.json; official site editions unchanged")
+    mode = "DRY RUN" if args.dry_run else "COLLECTED"
+    print(f'{mode} {payload["week_id"]}: {len(items)} eligible candidates; {len(errors)} warnings')
+    for stat in stats:
+        print(json.dumps(stat, ensure_ascii=False))
     for error in errors:
-        print("WARN RSS:", error, file=sys.stderr)
+        print(f"WARN {error}", file=sys.stderr)
+    if not args.dry_run:
+        preserve_period(ROOT / "data", payload)
+    if not any(s["state"] == "ok" for s in stats):
+        raise SystemExit("All sources failed; inspect the source diagnostics.")
 
 
 if __name__ == "__main__":
