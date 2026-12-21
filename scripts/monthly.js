@@ -14,9 +14,39 @@ function timeTaipei(){return new Date(new Date().toLocaleString('en-US',{timeZon
 function defaultMonth(){let d=timeTaipei(); d.setDate(1);d.setMonth(d.getMonth()-1);return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')}
 const argv=process.argv.slice(2), idx=argv.indexOf('--month'),month=idx>=0&&argv[idx+1]&&argv[idx+1]!=='last'?argv[idx+1]:defaultMonth(),preview=argv.includes('--preview'),testMode=argv.includes('--test');
 if(!/^20\d\d-(0[1-9]|1[0-2])$/.test(month))throw Error('Need YYYY-MM month');
-const filtered=data.editions.filter(e=>(e.period||'').slice(0,7).replace('/','-')===month || (e.published||'').slice(0,7)===month).sort((a,b)=>b.published.localeCompare(a.published));
-const allNews=filtered.flatMap(x=>x.news||[]); const seen=new Set();let news=allNews.filter(n=>{let k=(n.title||'').toLowerCase().replace(/\W/g,'');if(seen.has(k))return false;seen.add(k);return true});
-const trustedNews=news.filter(n=>!/待查核|尚待核實|RSS 標題/.test(n.type||'') && n.takeaway && n.url);news=trustedNews;const latest=filtered[0]||{};const comps=latest.competitors||[];const actions=latest.actions||[];const focus=latest.lesson||{};const hasMonthlyData=news.length>0;const first=news[0]||null;const leadConclusion=first?(first.takeaway||first.description):'本月尚無已審核的新消息；資料不足，不推論本月產業趨勢';
+const approvedEditions=data.editions.filter(e=>['reviewed','human_approved'].includes(e.review_status));
+const belongsToMonth=n=>typeof n.date==='string' && n.date.slice(0,7)===month &&
+  /^\d{4}-\d{2}-\d{2}$/.test(n.date) && Number.isFinite(Date.parse(n.date)) &&
+  new Date(n.date).toISOString().slice(0,10)===n.date &&
+  n.takeaway && n.url && !/待查核|待核實|待人工|未經審核|尚未核對|RSS 標題|pending|unverified/i.test(
+    [n.type,n.review_status].join(' '));
+const filtered=approvedEditions.filter(e=>(e.news||[]).some(belongsToMonth))
+  .sort((a,b)=>String(b.published||'').localeCompare(String(a.published||'')));
+const urls=new Set(), titles=new Set();
+const news=filtered.flatMap(e=>e.news||[]).filter(n=>{
+  if(!belongsToMonth(n)) return false;
+  let url;
+  try {
+    const link=new URL(n.url);
+    if(link.protocol!=='https:') return false;
+    link.hash='';
+    for(const key of [...link.searchParams.keys()]){
+      if(/^utm_|^(fbclid|gclid|oc)$/i.test(key)) link.searchParams.delete(key);
+    }
+    link.searchParams.sort();
+    url=link.href.replace(/^https:\/\/www\./,'https://').replace(/\/(?=[?]|$)/,'');
+  } catch { return false; }
+  const title=String(n.original_title||n.title||'').normalize('NFKC')
+    .toLowerCase().replace(/[^\p{L}\p{N}]/gu,'');
+  if(urls.has(url)||(title&&titles.has(title))) return false;
+  urls.add(url);
+  if(title) titles.add(title);
+  return true;
+}).sort((a,b)=>b.date.localeCompare(a.date));
+const latest=filtered[0]||{};
+const comps=latest.competitors||[], actions=latest.actions||[], focus=latest.lesson||{};
+const hasMonthlyData=news.length>0, first=news[0]||null;
+const leadConclusion=first?(first.takeaway||first.description):'本月尚無已審核的新消息；資料不足，不推論本月產業趨勢';
 const src=(n)=>n&&n.url?n.url:'';
 const pp=new pptxgen();pp.layout='LAYOUT_WIDE';pp.author='印刷與燙金箔技術情報中心';pp.subject='公開產業情報、技術應用、品保與研發決策';pp.title=`${month} 燙金箔技術情報${testMode?'系統測試':preview?'期中試刊':'月報'}`;pp.lang='zh-TW';pp.company='Univacco Technology Inc.';pp.theme={headFontFace:'Microsoft JhengHei',bodyFontFace:'Microsoft JhengHei',lang:'zh-TW'};
 const S=pp.ShapeType, C={b:'146EFF',d:'000082',black:'16213B',gray:'657188',pale:'F0F6FF',bg:'FFFFFF',line:'DFE8F6',warning:'C67524',green:'0B8975'};const W=13.333333,H=7.5;

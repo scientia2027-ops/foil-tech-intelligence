@@ -44,6 +44,7 @@ jobs:
           mkdir -p public
           cp index.html editor.html .nojekyll public/
           cp -R assets data reports public/
+          rm -f public/data/reviewed_import.json
       - name: Upload website to Pages
         uses: actions/upload-pages-artifact@v3
         with:
