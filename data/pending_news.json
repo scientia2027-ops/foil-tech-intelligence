@@ -1,32 +1,20 @@
 {
-  "week_id": "2026-W50",
-  "period": "2026-12-07–2026-12-13",
-  "collected_at": "2026-12-14T22:46:10+08:00",
+  "week_id": "2026-W51",
+  "period": "2026-12-14–2026-12-20",
+  "collected_at": "2026-12-21T14:06:40+08:00",
   "status": "RSS 候選待審｜非正式週報",
   "source_method": "Google News RSS / Bing News RSS / already published historical references (free)",
   "translation_method": "Argos Translate en-zh + OpenCC 繁體中文（若模型可用）",
   "items": [
     {
-      "id": "rss-5cca3646f65620",
-      "date": "2026-12-10",
-      "category": "熱燙與裝飾",
-      "source": "Labels & Labeling",
-      "url": "https://news.google.com/rss/articles/CBMiygFBVV95cUxPMG9zZ29ndFBtTk1mOXQtZXF1UG1Pdy1FRFFndjlIT3VRdlBTTldvV2lsbXdjdUIwNTlnQ21BQzRTR0FWWlFuY3RmOVBoNUFnNy1Fem1jNmVDdXJPaE5IUTktd256MTF5a0Y5UzBaNGZSZC1uZ0doUjBrZDRMcmdoaG9EeDNwQzF3UVd4aEQ2allYY2Jsb1ZGb3lydzJTbjFDaGVXYTNRVEoyNTFMbC1kY3pPM0t6dTZwOWQzTWIwUkg0WW0tNUE0MkxB?oc=5",
-      "original_title": "Loupe India 2026 finishing, embellishment and inspection review",
-      "title_zh": "印度Loupe 2026 完成、裝飾和檢查審查",
-      "translation_status": "免費離線機器初譯｜待人工校對",
-      "review_status": "待人工查核原文",
-      "verification": "RSS 僅為新聞候選；尚未核對原文、技術數據或來源宣稱。"
-    },
-    {
-      "id": "rss-2042a4e9609f19",
-      "date": "2026-12-08",
-      "category": "印刷與品質",
-      "source": "Labels & Labeling",
-      "url": "https://news.google.com/rss/articles/CBMiqAFBVV95cUxQQmN3dTZIQnBJdlFMRm40RjNQaVVocXpiRGlKSXJoWjhzRXlIV0ZCMWNibHd0UXpBbUlnVFRJaTZXdWJrVFdEdlBWWW1UbGQzZHlKQ0g3WklLR25PUmN0SXF4SkxfdE5RU21tRElwTmlpYjJCODRNSnc2M1d6RE5iWGdYMHVxZGxoSV9pYzAyMlB2eXJ1ZXpHdkhwYXAtMEwzbDlfTmk3YUs?oc=5",
-      "original_title": "Technical priorities for streamlined flexo label printing",
-      "title_zh": "簡化彈性標籤印刷的技術優先事項",
-      "translation_status": "免費離線機器初譯｜待人工校對",
+      "id": "rss-e18c3f9289589e",
+      "date": "2026-12-17",
+      "category": "冷燙與應用",
+      "source": "Label and Narrow Web",
+      "url": "https://news.google.com/rss/articles/CBMimgFBVV95cUxQM1M3RHpzdkl6Q1dsZkJ1SW55aHlpcVZOWlk5UHZDSXFfYmVtTkE0MU9vaTM0SFpCQ1ZTOWZMODRrQW9jMDdCbzlGRDVuNm1MRW5fMUZKXzJtbUgwTnpveDRFcDhZMVloUm13R1prYTl2YXc3YllOVU1qNkRiYWF3ZTQ5QmFHeEdDbFczeE1YeW14ZlNRbnZiRGl3?oc=5",
+      "original_title": "CFS launches online cold foil roll calculator",
+      "title_zh": "",
+      "translation_status": "翻譯暫不可用｜保留英文原標題",
       "review_status": "待人工查核原文",
       "verification": "RSS 僅為新聞候選；尚未核對原文、技術數據或來源宣稱。"
     }
